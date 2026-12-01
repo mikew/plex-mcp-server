@@ -10,12 +10,19 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import {
+  createServer,
+  type IncomingMessage,
+  type Server as HttpServer,
+  type ServerResponse,
+} from "node:http";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { CancelledNotificationSchema, isJSONRPCRequest, type RequestId } from "@modelcontextprotocol/sdk/types.js";
+import { positiveIntFromEnv } from "./utils.js";
 
-type TransportMode = "stdio" | "http";
+export type TransportMode = "stdio" | "http";
 
 /** URL path the MCP endpoint is served on unless --path or MCP_PATH says otherwise. */
 export const DEFAULT_MCP_PATH = "/mcp";
@@ -85,9 +92,52 @@ interface SessionTransport {
   onclose?: (() => void) | undefined;
 }
 
+/** A POST to a session whose response is still open. */
+export interface OpenPost {
+  res: TrackedResponse;
+  /** Its requests that still await a reply. Undefined until its body has been read. */
+  requestIds?: Set<RequestId>;
+}
+
+/** The parts of a POST's response the store uses. */
+type TrackedResponse = Pick<ServerResponse, "once" | "headersSent" | "writableEnded" | "writeHead" | "end">;
+
 interface SessionEntry {
   transport: SessionTransport;
   lastActivity: number;
+  /** A session is never idle while one of these is still being read or awaits a reply. */
+  openPosts: Set<OpenPost>;
+}
+
+/**
+ * Answers the POSTs a closed session's transport left open. In JSON response mode the
+ * SDK's close() drops what it needs to answer a POST still waiting, a cancelled call's for
+ * instance, so the POST would stay open until the client disconnected, and kept server
+ * shutdown waiting on it. Only POSTs already handed to the SDK, whose body was recorded:
+ * the handler answers one still being read itself, and must not find it answered.
+ */
+function answerOrphanedPosts(entry: SessionEntry): void {
+  for (const { res, requestIds } of entry.openPosts) {
+    if (requestIds === undefined || res.headersSent || res.writableEnded) continue;
+    sendRpcError(res, 404, -32001, "Session not found or expired");
+  }
+}
+
+/** The requests a POST body sends, and the earlier requests it cancels. */
+function readMessages(body: unknown): { requestIds: RequestId[]; cancelledIds: RequestId[] } {
+  const requestIds: RequestId[] = [];
+  const cancelledIds: RequestId[] = [];
+  for (const message of Array.isArray(body) ? body : [body]) {
+    if (isJSONRPCRequest(message)) {
+      requestIds.push(message.id);
+      continue;
+    }
+    const cancelled = CancelledNotificationSchema.safeParse(message);
+    if (cancelled.success && cancelled.data.params.requestId !== undefined) {
+      cancelledIds.push(cancelled.data.params.requestId);
+    }
+  }
+  return { requestIds, cancelledIds };
 }
 
 export interface SessionStoreOptions {
@@ -136,7 +186,7 @@ export class SessionStore {
     if (!this.sessions.has(id) && this.isFull()) {
       throw new SessionLimitError(this.maxSessions);
     }
-    this.sessions.set(id, { transport, lastActivity: this.now() });
+    this.sessions.set(id, { transport, lastActivity: this.now(), openPosts: new Set() });
   }
 
   /** Look up a session, recording the lookup as activity. */
@@ -147,15 +197,60 @@ export class SessionStore {
     return entry.transport;
   }
 
+  /**
+   * Keeps a session from expiring while a POST to it runs, and records its end as activity.
+   * A request can run longer than the idle timeout, a large export for instance, and the
+   * sweeper used to close its session under it. Call it before the first await of the
+   * request, so the response cannot close before the listener is attached, then pass the
+   * returned POST to recordBody() once its body is parsed. Unknown sessions are ignored.
+   */
+  trackRequest(id: string, res: TrackedResponse): OpenPost | undefined {
+    const entry = this.sessions.get(id);
+    if (!entry) return undefined;
+    const post: OpenPost = { res };
+    entry.openPosts.add(post);
+    res.once("close", () => {
+      entry.openPosts.delete(post);
+      entry.lastActivity = this.now();
+    });
+    return post;
+  }
+
+  /**
+   * Records what a POST's body holds: the requests that keep its session busy until they
+   * are answered, and the cancellations that stop earlier ones from doing so. The server
+   * never answers a cancelled request, so its POST stays open until the session closes,
+   * and used to keep the session from ever expiring. Unknown sessions are ignored.
+   */
+  recordBody(id: string, post: OpenPost | undefined, body: unknown): void {
+    const entry = this.sessions.get(id);
+    if (!entry) return;
+    const { requestIds, cancelledIds } = readMessages(body);
+    if (post) post.requestIds = new Set(requestIds);
+    for (const cancelled of cancelledIds) {
+      for (const open of entry.openPosts) open.requestIds?.delete(cancelled);
+    }
+  }
+
+  private isBusy(entry: SessionEntry): boolean {
+    for (const post of entry.openPosts) {
+      if (post.requestIds === undefined || post.requestIds.size > 0) return true;
+    }
+    return false;
+  }
+
   close(id: string): void {
     const entry = this.sessions.get(id);
     if (!entry) return;
 
+    // Deleted first: the transport's own close path fires onclose, which re-enters
+    // here and finds nothing. onclose stays attached, as it is also the only route
+    // to the Server's onclose, where per-session cleanup hangs.
     this.sessions.delete(id);
-    // Detach before closing: the transport's own close path fires onclose,
-    // which would otherwise re-enter here.
-    entry.transport.onclose = undefined;
-    void entry.transport.close().catch(() => {});
+    void entry.transport
+      .close()
+      .catch(() => {})
+      .finally(() => answerOrphanedPosts(entry));
   }
 
   /** Close every session idle beyond the timeout. Returns the closed IDs. */
@@ -164,7 +259,7 @@ export class SessionStore {
     const expired: string[] = [];
 
     for (const [id, entry] of this.sessions) {
-      if (entry.lastActivity < deadline) expired.push(id);
+      if (!this.isBusy(entry) && entry.lastActivity < deadline) expired.push(id);
     }
     for (const id of expired) this.close(id);
 
@@ -217,12 +312,12 @@ function stripTrailingSlashes(path: string): string {
   return path.replace(/\/+$/, "") || "/";
 }
 
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+function sendJson(res: Pick<ServerResponse, "writeHead" | "end">, status: number, payload: unknown): void {
   res.writeHead(status, { "Content-Type": "application/json" });
   res.end(JSON.stringify(payload));
 }
 
-function sendRpcError(res: ServerResponse, status: number, code: number, message: string): void {
+function sendRpcError(res: Pick<ServerResponse, "writeHead" | "end">, status: number, code: number, message: string): void {
   sendJson(res, status, { jsonrpc: "2.0", error: { code, message }, id: null });
 }
 
@@ -267,6 +362,10 @@ export function createMcpRequestHandler(options: McpHandlerOptions) {
     const rawSessionId = req.headers["mcp-session-id"];
     const sessionId = typeof rawSessionId === "string" ? rawSessionId : undefined;
 
+    // Not GET: its SSE stream stays open as long as the client likes, and would keep an
+    // otherwise idle session alive for good.
+    const post = req.method === "POST" && sessionId ? store.trackRequest(sessionId, res) : undefined;
+
     // GET (SSE stream) and DELETE (session teardown) carry no body and always
     // belong to an existing session.
     if (req.method !== "POST") {
@@ -309,6 +408,7 @@ export function createMcpRequestHandler(options: McpHandlerOptions) {
 
     // ── Existing session ──────────────────────────────────────────────────
     if (sessionId) {
+      store.recordBody(sessionId, post, body);
       const transport = store.get(sessionId);
       if (!transport) {
         sendRpcError(res, 404, -32001, "Session not found or expired");
@@ -344,7 +444,8 @@ export function createMcpRequestHandler(options: McpHandlerOptions) {
         console.error(`Session ${transport.sessionId} initialized (total: ${store.size})`);
       } catch (error) {
         if (error instanceof SessionLimitError) {
-          transport.onclose = undefined;
+          // onclose stays attached so the Server hears about it; the store never
+          // held this session, so its close(id) is a no-op.
           void transport.close().catch(() => {});
           return;
         }
@@ -354,11 +455,37 @@ export function createMcpRequestHandler(options: McpHandlerOptions) {
   };
 }
 
-function parseArgs(): { transport: TransportMode; port: number; mcpPath: string } {
-  const args = process.argv.slice(2);
+/**
+ * The address the HTTP transport listens on unless told otherwise.
+ *
+ * Loopback only: the endpoint has no authentication, so reaching it from
+ * another machine must be something the operator asks for (`--host` or
+ * `MCP_HOST`), never the default.
+ */
+export const DEFAULT_MCP_HOST = "127.0.0.1";
+
+/** True for addresses only this machine can reach. */
+export function isLoopbackHost(host: string): boolean {
+  const value = host.trim().toLowerCase();
+  return (
+    value === "localhost" || value === "::1" || /^(::ffff:)?127(\.\d{1,3}){3}$/.test(value)
+  );
+}
+
+/** Host and port as they appear in a URL: IPv6 addresses need brackets. */
+export function formatHostPort(host: string, port: number): string {
+  return host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
+}
+
+export function parseArgs(
+  args: string[] = process.argv.slice(2),
+  env: NodeJS.ProcessEnv = process.env
+): { transport: TransportMode; port: number; mcpPath: string; host: string } {
   let transport: TransportMode = "stdio";
   let port = 3000;
   let mcpPath = DEFAULT_MCP_PATH;
+  let host = DEFAULT_MCP_HOST;
+  let hostFromFlag = false;
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--transport" && args[i + 1]) {
@@ -380,46 +507,64 @@ function parseArgs(): { transport: TransportMode; port: number; mcpPath: string 
       mcpPath = normalizeMcpPath(args[i + 1]);
       i++;
     }
+    if (args[i] === "--host" && args[i + 1]) {
+      const value = args[i + 1].trim();
+      // No address starts with a dash: this is the next flag, and taking it as
+      // the host would also swallow that flag (`--host --transport http`).
+      if (value.startsWith("-")) {
+        throw new Error(`Invalid host: ${value}`);
+      }
+      if (value) {
+        host = value;
+        hostFromFlag = true;
+      }
+      i++;
+    }
   }
 
-  if (process.env.MCP_PORT) {
-    const envPort = parseInt(process.env.MCP_PORT, 10);
+  if (env.MCP_PORT) {
+    const envPort = parseInt(env.MCP_PORT, 10);
     if (Number.isFinite(envPort) && envPort >= 1 && envPort <= 65535) {
       port = envPort;
     }
   }
 
-  if (process.env.MCP_PATH) {
-    mcpPath = normalizeMcpPath(process.env.MCP_PATH);
+  if (env.MCP_PATH) {
+    mcpPath = normalizeMcpPath(env.MCP_PATH);
   }
 
-  return { transport, port, mcpPath };
-}
+  // Unlike MCP_PORT, MCP_HOST does not override the flag. The Docker image sets
+  // MCP_HOST=0.0.0.0, and an explicit `--host 127.0.0.1` must not be widened by
+  // a default the operator never typed. A blank value is ignored, so it cannot
+  // fall through to Node's default of every interface.
+  const envHost = env.MCP_HOST?.trim();
+  if (envHost && !hostFromFlag) {
+    host = envHost;
+  }
 
-function positiveIntFromEnv(name: string, fallback: number): number {
-  const raw = process.env[name];
-  if (!raw) return fallback;
-  const value = parseInt(raw, 10);
-  return Number.isFinite(value) && value > 0 ? value : fallback;
+  return { transport, port, mcpPath, host };
 }
 
 /**
- * Start the server on the transport selected by argv.
+ * Start the server on the transport selected by argv. Returns the HTTP server
+ * when the transport is HTTP, and undefined over stdio.
  *
  * Takes a factory rather than an instance: HTTP mode needs a fresh Server per
- * session, and only the caller knows how to build one.
+ * session, and only the caller knows how to build one. The factory is told
+ * which transport is active, since some tools behave differently over HTTP.
  */
 export async function startServer(
-  getServer: () => Server,
+  buildServer: (transport: TransportMode) => Server,
   serverName: string
-): Promise<void> {
-  const { transport, port, mcpPath } = parseArgs();
+): Promise<HttpServer | undefined> {
+  const { transport, port, mcpPath, host } = parseArgs();
+  const getServer = () => buildServer(transport);
 
   if (transport === "stdio") {
     // One process, one client, one session — no session tracking needed.
     await getServer().connect(new StdioServerTransport());
     console.error(`${serverName} running on stdio`);
-    return;
+    return undefined;
   }
 
   const store = new SessionStore({
@@ -438,7 +583,29 @@ export async function startServer(
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
 
-  httpServer.listen(port, () => {
-    console.error(`${serverName} running on http://localhost:${port}${mcpPath}`);
+  // Resolves once the socket is bound, so the log line can report the address
+  // the socket really has. A bind failure rejects instead of surfacing as an
+  // unhandled 'error' event.
+  await new Promise<void>((resolve, reject) => {
+    httpServer.once("error", reject);
+    httpServer.listen(port, host, () => {
+      httpServer.off("error", reject);
+      resolve();
+    });
   });
+
+  // Report what was bound, not what was asked for: a name such as "localhost"
+  // can resolve to either 127.0.0.1 or ::1.
+  const bound = httpServer.address();
+  const boundHost = bound && typeof bound === "object" ? bound.address : host;
+  console.error(`${serverName} running on http://${formatHostPort(boundHost, port)}${mcpPath}`);
+  if (!isLoopbackHost(boundHost)) {
+    console.error(
+      `Warning: listening on ${boundHost}, which other machines may be able to reach. ` +
+        "This endpoint has no authentication: anyone who can connect can call every tool " +
+        "with your configured credentials. Publish the port to trusted hosts only, or put " +
+        "an authenticating proxy in front."
+    );
+  }
+  return httpServer;
 }

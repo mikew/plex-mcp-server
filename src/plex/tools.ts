@@ -10,6 +10,13 @@ import path from "node:path";
 import { PlexClient, PlexPagingError } from "./client.js";
 import { MCPResponse, LibraryMovieRecord, TasteProfile } from "./types.js";
 import {
+  ExportStore,
+  exportTooLargeError,
+  libraryExportName,
+  randomExportName,
+  type ExportFile,
+} from "./export-store.js";
+import {
   DEFAULT_LIMITS,
   COMPLETION_THRESHOLD,
   PLEX_CONTAINER_SIZE,
@@ -27,6 +34,8 @@ import {
   PLEX_TAGGABLE_TYPE_IDS,
   MAX_DISCOVER_SEARCH_LIMIT,
   DISCOVER_SEARCH_TYPES,
+  exportPageTimeoutMs,
+  PLEX_OWNER_ACCOUNT_ID,
 } from "./constants.js";
 import { truncate, validatePlexId, sanitizeSearchQuery, validatePlexMediaContainer, validatePlexTotalSize } from "../shared/utils.js";
 import { formatToolPayload } from "../shared/output-format.js";
@@ -37,6 +46,25 @@ import { formatToolPayload } from "../shared/output-format.js";
  */
 function firstPage(size: number) {
   return { "X-Plex-Container-Start": 0, "X-Plex-Container-Size": size };
+}
+
+/** Stops an export whose call the client cancelled. The client never sees this error. */
+function throwIfExportCancelled(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) {
+    throw new McpError(ErrorCode.InvalidRequest, "Failed to export library: the request was cancelled");
+  }
+}
+
+/**
+ * The HTTP status a failed request was answered with, or undefined when it got no answer
+ * (no connection, a timeout). axios puts it on the error's response; an error that carries
+ * only axios's message, "Request failed with status code 401", is read from that.
+ */
+function httpStatusOf(error: unknown): number | undefined {
+  const status = (error as { response?: { status?: unknown } } | undefined)?.response?.status;
+  if (typeof status === "number") return status;
+  const fromMessage = error instanceof Error ? error.message.match(/\bstatus code (\d{3})\b/) : null;
+  return fromMessage ? Number(fromMessage[1]) : undefined;
 }
 
 /** Helper: wrap a JSON value as an MCP text response */
@@ -134,10 +162,18 @@ type MetadataUpdateInput = {
 
 type EditableTagType = "genre" | "collection" | "role" | "director";
 
+export interface PlexToolsOptions {
+  /** HTTP transport: export_library stores files here and returns a resource link instead of a server path. */
+  exportStore?: ExportStore;
+}
+
 export class PlexTools {
   private machineIdentifier?: string;
 
-  constructor(private client: PlexClient) {}
+  constructor(
+    private client: PlexClient,
+    private options: PlexToolsOptions = {}
+  ) {}
 
   // ── Core tools ──────────────────────────────────────────────
 
@@ -214,13 +250,41 @@ export class PlexTools {
     libraryKey: string,
     type?: string,
     outputPath?: string,
-    pageSize: number = DEFAULT_LIMITS.exportPageSize
+    pageSize: number = DEFAULT_LIMITS.exportPageSize,
+    signal?: AbortSignal
   ): Promise<MCPResponse> {
     validatePlexId(libraryKey, "libraryKey");
+    const exportStore = this.options.exportStore;
+    // Over HTTP a session runs one export at a time, so parallel exports cannot each
+    // take up to the session's whole limit on disk. A call the client gave up on while
+    // it waited does not run: publishing it would evict exports the client still uses.
+    const run = async () => {
+      throwIfExportCancelled(signal);
+      return this.writeLibraryExport(libraryKey, type, outputPath, pageSize, signal);
+    };
+    return exportStore ? exportStore.runExclusive(run) : run();
+  }
 
+  private async writeLibraryExport(
+    libraryKey: string,
+    type: string | undefined,
+    outputPath: string | undefined,
+    pageSize: number,
+    signal: AbortSignal | undefined
+  ): Promise<MCPResponse> {
+    const exportStore = this.options.exportStore;
+    // Over HTTP the name becomes the resource URI, which must not be guessable.
+    const exportName = exportStore ? randomExportName() : libraryExportName(libraryKey);
     const baseExportDir = path.resolve(process.cwd(), "exports");
     let exportPath: string;
-    if (outputPath) {
+    if (exportStore) {
+      // The client cannot use a server path, so outputPath is not honoured here.
+      try {
+        exportPath = await exportStore.reserve(exportName);
+      } catch (error) {
+        throw this.exportFailure(error);
+      }
+    } else if (outputPath) {
       if (path.isAbsolute(outputPath)) {
         throw new McpError(ErrorCode.InvalidRequest, "Absolute paths are not allowed for outputPath");
       }
@@ -235,18 +299,35 @@ export class PlexTools {
       }
       exportPath = resolvedPath;
     } else {
-      exportPath = path.join(baseExportDir, `library_${libraryKey}_${Date.now()}.json`);
+      exportPath = path.join(baseExportDir, exportName);
     }
 
-    await mkdir(path.dirname(exportPath), { recursive: true });
+    // The store made its own directory. Creating it again here would bring back the
+    // directory of a session that closed in the meantime.
+    if (!exportStore) {
+      await mkdir(path.dirname(exportPath), { recursive: true });
+    }
 
     const safePageSize =
       Number.isFinite(pageSize) && pageSize > 0 ? Math.floor(pageSize) : DEFAULT_LIMITS.exportPageSize;
+    const pageTimeoutMs = exportPageTimeoutMs();
     const stream = createWriteStream(exportPath, { encoding: "utf8" });
     let streamError: Error | null = null;
     stream.once("error", (error) => {
       streamError = error as Error;
     });
+
+    // Over HTTP the export must fit in the session's space. Stop as soon as it cannot,
+    // rather than write the whole file only to refuse it.
+    const maxBytes = exportStore?.maxBytes ?? Infinity;
+    let bytesWritten = 0;
+    const write = (chunk: string) => {
+      bytesWritten += Buffer.byteLength(chunk, "utf8");
+      if (bytesWritten > maxBytes) {
+        throw exportTooLargeError(maxBytes);
+      }
+      return this.writeToStream(stream, chunk);
+    };
 
     let offset = 0;
     let totalSize = 0;
@@ -254,9 +335,11 @@ export class PlexTools {
     let isFirst = true;
 
     try {
-      await this.writeToStream(stream, "[\n");
+      await write("[\n");
 
       while (true) {
+        // A cancelled export stops here, between pages, and the signal below aborts the page in flight.
+        throwIfExportCancelled(signal);
         const params: Record<string, string | number> = {
           "X-Plex-Container-Start": offset,
           "X-Plex-Container-Size": safePageSize,
@@ -265,7 +348,12 @@ export class PlexTools {
           params.type = this.client.getPlexTypeId(type);
         }
 
-        const data = await this.client.makeRequest(`/library/sections/${libraryKey}/all`, params);
+        const data = await this.client.makeRequest(
+          `/library/sections/${libraryKey}/all`,
+          params,
+          "GET",
+          { timeout: pageTimeoutMs, signal }
+        );
         const container = data as {
           MediaContainer?: { Metadata?: Record<string, unknown>[]; totalSize?: number };
         };
@@ -274,11 +362,10 @@ export class PlexTools {
 
         for (const item of items) {
           if (!isFirst) {
-            await this.writeToStream(stream, ",\n");
+            await write(",\n");
           }
 
-          await this.writeToStream(
-            stream,
+          await write(
             JSON.stringify({
               ratingKey: item.ratingKey,
               title: item.title,
@@ -300,25 +387,62 @@ export class PlexTools {
         }
       }
 
-      await this.writeToStream(stream, "\n]\n");
+      await write("\n]\n");
       await this.finishStream(stream);
     } catch (error) {
+      // Read before destroy(): destroying with a write still buffered makes the stream
+      // emit an error of its own, which would hide the real cause.
+      const failure = error instanceof McpError ? error : this.exportFailure(streamError || error);
       stream.destroy();
       await rm(exportPath, { force: true }).catch(() => undefined);
-      if (error instanceof McpError) {
-        throw error;
+      // An aborted page request fails with axios's "canceled", which is not a server fault.
+      throwIfExportCancelled(signal);
+      throw failure;
+    }
+
+    const exportType = type || "all";
+    const exportedSize = totalSize || totalExported;
+
+    if (exportStore) {
+      let file: ExportFile;
+      try {
+        // Publishing evicts older exports, which a cancelled call must not do.
+        throwIfExportCancelled(signal);
+        file = await exportStore.publish(exportName);
+      } catch (error) {
+        // Most likely the session closed while the export ran.
+        await rm(exportPath, { force: true }).catch(() => undefined);
+        throw this.exportFailure(error);
       }
-      const message = this.getErrorMessage(streamError || error);
-      throw new McpError(ErrorCode.InternalError, `Failed to export library: ${message}`);
+      return {
+        ...jsonResponse({
+          exported: true,
+          libraryKey,
+          type: exportType,
+          totalExported,
+          totalSize: exportedSize,
+          resourceUri: file.uri,
+        }),
+        resourceLinks: [
+          {
+            type: "resource_link",
+            uri: file.uri,
+            name: file.name,
+            mimeType: file.mimeType,
+            size: file.size,
+            description: `Library ${libraryKey} export (${totalExported} items). Fetch it with resources/read.`,
+          },
+        ],
+      };
     }
 
     return jsonResponse({
       exported: true,
       libraryKey,
-      type: type || "all",
+      type: exportType,
       outputPath: exportPath,
       totalExported,
-      totalSize: totalSize || totalExported,
+      totalSize: exportedSize,
     });
   }
 
@@ -1183,7 +1307,10 @@ export class PlexTools {
    * listing ends. For filters Plex can't apply itself. Stops on a short page, on Plex's
    * totalSize, on a page identical to the last (Plex ignored the offset), or after
    * PLEX_FILTERED_SCAN_MAX_PAGES. The last two are reported as scanCapped, since the
-   * listing may hold more matches. `endsAt` marks the first row of a tail that can hold no
+   * listing may hold more matches. So is a request that fails after the first page: the
+   * rows kept so far are returned, with the error as `failure` so a caller with a better
+   * fallback can still take it. A failing first page throws, as there is nothing to keep.
+   * `endsAt` marks the first row of a tail that can hold no
    * more matches: the row and everything after it are dropped and the listing counts as
    * finished.
    */
@@ -1194,18 +1321,32 @@ export class PlexTools {
     keep: (row: Record<string, unknown>) => boolean,
     limit: number,
     endsAt?: (row: Record<string, unknown>) => boolean
-  ): Promise<{ rows: Record<string, unknown>[]; scanCapped: boolean }> {
+  ): Promise<{ rows: Record<string, unknown>[]; scanCapped: boolean; failure?: unknown }> {
     const kept: Record<string, unknown>[] = [];
     let received = 0;
     let previousKeys: string | undefined;
     let finished = false;
+    let failure: unknown;
 
     for (let page = 0; page < PLEX_FILTERED_SCAN_MAX_PAGES; page++) {
-      const data = await this.client.makeRequest(endpoint, {
-        ...params,
-        "X-Plex-Container-Start": received,
-        "X-Plex-Container-Size": pageSize,
-      });
+      let data: unknown;
+      try {
+        data = await this.client.makeRequest(endpoint, {
+          ...params,
+          "X-Plex-Container-Start": received,
+          "X-Plex-Container-Size": pageSize,
+        });
+      } catch (error) {
+        if (page === 0) {
+          throw error;
+        }
+        // Keep what earlier pages gave; finished stays false, so the result is scanCapped.
+        console.error(
+          `collectFiltered: page ${page + 1} of ${endpoint} failed, returning ${kept.length} rows read so far: ${this.getErrorMessage(error)}`
+        );
+        failure = error;
+        break;
+      }
       const container = (data as { MediaContainer?: { Metadata?: Record<string, unknown>[]; totalSize?: unknown } })
         .MediaContainer;
       const rows = container?.Metadata || [];
@@ -1232,13 +1373,16 @@ export class PlexTools {
       }
     }
 
-    return { rows: kept.slice(0, limit), scanCapped: !finished };
+    return { rows: kept.slice(0, limit), scanCapped: !finished, ...(failure !== undefined && { failure }) };
   }
 
   /**
    * Session history from Plex's history endpoint, as data. Throws if the
-   * endpoint fails; callers choose their own fallback. Callers that need data
-   * use this and not getWatchHistory, whose text may be TOON instead of JSON.
+   * endpoint fails on its first request; callers choose their own fallback. With a
+   * type filter the history is paged: a later page that fails returns the rows kept
+   * so far, flagged scanCapped. If none were kept it throws as well.
+   * Callers that need data use this and not getWatchHistory, whose text may be TOON
+   * instead of JSON.
    */
   private async fetchWatchHistory(
     limit: number,
@@ -1265,13 +1409,17 @@ export class PlexTools {
     } else {
       // The type filter is ours, not Plex's, so page until there are enough matches.
       const pageLimit = Math.max(1, limit);
-      ({ rows: sessions, scanCapped } = await this.collectFiltered(
+      let failure: unknown;
+      ({ rows: sessions, scanCapped, failure } = await this.collectFiltered(
         endpoint,
         params,
         Math.max(pageLimit, 100),
         (session) => session.type === rowType,
         pageLimit
       ));
+      if (failure !== undefined && sessions.length === 0) {
+        throw failure;
+      }
     }
 
     return {
@@ -1316,15 +1464,18 @@ export class PlexTools {
       return jsonResponse(await this.fetchWatchHistory(limit, userId, rowType));
     } catch (error) {
       console.error(`get_watch_history: watch history failed, using library metadata: ${this.getErrorMessage(error)}`);
-      // Fallback: build pseudo-history from library metadata
+      // Fallback: build pseudo-history from library metadata, read as the requested account
       try {
-        return await this.getWatchHistoryFromLibraries(limit, userId, mediaType);
+        const tools = userId === undefined ? this : new PlexTools(await this.clientForAccount(userId), this.options);
+        return await tools.getWatchHistoryFromLibraries(limit, mediaType);
       } catch (fallbackError) {
         console.error(`get_watch_history: library fallback failed: ${this.getErrorMessage(fallbackError)}`);
         return jsonResponse({
           error: "Watch history not available",
           message: "Unable to retrieve watch history from this Plex server",
           suggestion: "This feature may require Plex Pass or detailed logging to be enabled",
+          // Says why no rows came back for this user rather than the configured account's.
+          ...(userId !== undefined && { reason: this.getErrorMessage(fallbackError) }),
           watchHistory: [],
         });
       }
@@ -1604,10 +1755,22 @@ export class PlexTools {
 
   // ── Private helpers ─────────────────────────────────────────
 
+  /**
+   * A stream that failed to open, or failed earlier, is destroyed: a write to it returns
+   * false and no drain or error follows, so waiting on one would never end.
+   */
+  private assertStreamUsable(stream: ReturnType<typeof createWriteStream>): void {
+    if (stream.destroyed) {
+      throw stream.errored ?? new Error("The export file was closed before the export finished");
+    }
+  }
+
   private async writeToStream(stream: ReturnType<typeof createWriteStream>, chunk: string): Promise<void> {
+    this.assertStreamUsable(stream);
     if (stream.write(chunk)) {
       return;
     }
+    this.assertStreamUsable(stream);
     await new Promise<void>((resolve, reject) => {
       const onDrain = () => {
         stream.off("error", onError);
@@ -1624,6 +1787,7 @@ export class PlexTools {
   }
 
   private async finishStream(stream: ReturnType<typeof createWriteStream>): Promise<void> {
+    this.assertStreamUsable(stream);
     await new Promise<void>((resolve, reject) => {
       stream.once("finish", () => resolve());
       stream.once("error", (error) => reject(error));
@@ -1643,6 +1807,20 @@ export class PlexTools {
 
   private getErrorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
+  }
+
+  /**
+   * The error a failed export reports. A filesystem error names a file on the server, which
+   * an HTTP client must not see, so it gets a generic message and the details go to the log.
+   * Over stdio the client runs on the same machine and the path helps, so it is kept.
+   */
+  private exportFailure(error: unknown): McpError {
+    if (error instanceof McpError) return error;
+    if (this.options.exportStore && typeof (error as NodeJS.ErrnoException | undefined)?.path === "string") {
+      console.error("Library export failed:", error);
+      return new McpError(ErrorCode.InternalError, "Failed to export library: the server could not write the export file");
+    }
+    return new McpError(ErrorCode.InternalError, `Failed to export library: ${this.getErrorMessage(error)}`);
   }
 
   private parseResponseText(response: MCPResponse): Record<string, unknown> | undefined {
@@ -2023,11 +2201,43 @@ export class PlexTools {
     });
   }
 
-  private async getWatchHistoryFromLibraries(
-    limit: number,
-    userId?: string,
-    mediaType: string = "all"
-  ): Promise<MCPResponse> {
+  /**
+   * A client that reads this server as one account. Plex reports watch state (viewCount,
+   * lastViewedAt) for the account whose token makes the request, and library listings take
+   * no account parameter, so another account's views need that account's own token. plex.tv
+   * lists it only to the server owner, so a successful lookup also shows the configured
+   * token is the owner's, which the server knows as PLEX_OWNER_ACCOUNT_ID.
+   */
+  private async clientForAccount(accountId: string): Promise<PlexClient> {
+    const machineIdentifier = await this.getMachineIdentifier();
+    let token: string | undefined;
+    try {
+      token = await this.client.getAccountServerToken(machineIdentifier, accountId);
+    } catch (error) {
+      const reason = this.getErrorMessage(error);
+      // Only a refusal says anything about whose token this is. An outage, a rate limit or
+      // a failed connection would send the owner looking for a token problem.
+      const status = httpStatusOf(error);
+      if (status !== 401 && status !== 403) {
+        throw new Error(
+          `Cannot read account ${accountId}'s watch state: the plex.tv lookup of this server's users failed: ${reason}`
+        );
+      }
+      throw new Error(
+        `Cannot read account ${accountId}'s watch state: plex.tv lists this server's users only to the server owner's token, ` +
+          `so a non-owner PLEX_TOKEN cannot specify userId; omit it to use PLEX_TOKEN's own account: ${reason}`
+      );
+    }
+    if (token) {
+      return this.client.withToken(token);
+    }
+    if (accountId === PLEX_OWNER_ACCOUNT_ID) {
+      return this.client;
+    }
+    throw new Error(`No access token for account ${accountId}: plex.tv does not list it as a user of this server`);
+  }
+
+  private async getWatchHistoryFromLibraries(limit: number, mediaType: string = "all"): Promise<MCPResponse> {
     const librariesData = await this.client.makeRequest("/library/sections");
     const libContainer = librariesData as { MediaContainer?: { Directory?: Record<string, unknown>[] } };
     const libraries = libContainer.MediaContainer?.Directory || [];
@@ -2258,7 +2468,9 @@ export class PlexTools {
     qualityBias: number = 1.0,
     traktWatchedTitles?: Set<string>,
   ): Promise<MCPResponse> {
-    const allMovies = await this.client.getLibraryMoviesWithMeta(libraryKey, userId);
+    // Plex reports watch state for the token's account, so read the library as the user.
+    const client = userId === undefined ? this.client : await this.clientForAccount(userId);
+    const allMovies = await client.getLibraryMoviesWithMeta(libraryKey);
 
     // Merge Plex and Trakt watched data — Trakt catches off-Plex watches
     const isWatched = (m: LibraryMovieRecord): boolean => {

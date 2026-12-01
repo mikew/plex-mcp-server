@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 // DEPRECATED: Use plex-mcp-server instead (unified server with all tools).
-// This shim exists for backward compatibility and will be removed in v2.0.0.
+// This shim exists for backward compatibility and may be removed in a future major release.
 
 console.error(
   "[plex-mcp-server] The 'plex-arr-server' binary is deprecated. " +
@@ -9,9 +9,6 @@ console.error(
   "See https://github.com/niavasha/plex-mcp-server#migration for details."
 );
 
-import { main } from "./plex-mcp-server.js";
-
-main().catch((error) => {
-  console.error("Server error:", error);
-  process.exit(1);
-});
+// The unified server starts itself when its module loads. Calling main() here as well
+// started a second server in the same process.
+import "./plex-mcp-server.js";

@@ -2,12 +2,24 @@
  * Tool Registry — eliminates switch statements for tool dispatch.
  */
 
-import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import {
+  DEFAULT_NEGOTIATED_PROTOCOL_VERSION,
+  ErrorCode,
+  McpError,
+  type RequestInfo,
+} from "@modelcontextprotocol/sdk/types.js";
 import { PlexTools } from "./tools.js";
 import { MCPResponse } from "./types.js";
-import { DEFAULT_LIMITS, isMutativeOpsEnabled, PLEX_MUTATIVE_OPS_ENV_VAR } from "./constants.js";
+import { DEFAULT_LIMITS, isMutativeOpsEnabled, PLEX_MUTATIVE_OPS_ENV_VAR, PLEX_OWNER_ACCOUNT_ID } from "./constants.js";
 
-type ToolHandler = (args: Record<string, unknown>) => Promise<MCPResponse>;
+/**
+ * `signal` aborts when the client cancels the call or the server closes the call's
+ * transport, which over HTTP is when its session ends: on DELETE, idle expiry or shutdown.
+ * A client that just goes away does not abort it. A dropped HTTP connection goes unnoticed
+ * until its session ends, which a client that keeps using the session puts off, and over
+ * stdio the SDK does not act on stdin closing.
+ */
+type ToolHandler = (args: Record<string, unknown>, signal?: AbortSignal) => Promise<MCPResponse>;
 type TraktStatsProvider = {
   traktGetUserStats(): Promise<Record<string, unknown>>;
   getWatchedMovieTitles(): Promise<Array<{ title: string; year: number; plays: number }> | null>;
@@ -18,16 +30,52 @@ type ToolRegistryOptions = {
   traktFunctions?: TraktStatsProvider;
 };
 
+/** The first protocol version with resource_link content. */
+export const RESOURCE_LINK_PROTOCOL_VERSION = "2025-06-18";
+
+/**
+ * The protocol version a tool call runs under. Over HTTP, clients on 2025-06-18 and
+ * later send it with every request; a request without it means 2025-03-26, as the spec
+ * says. Over stdio there are no headers, and no tool returns links there.
+ */
+export function protocolVersionOf(requestInfo: Pick<RequestInfo, "headers"> | undefined): string {
+  const header = requestInfo?.headers["mcp-protocol-version"];
+  return typeof header === "string" ? header : DEFAULT_NEGOTIATED_PROTOCOL_VERSION;
+}
+
+/**
+ * Moves a response's resource links into `content`, where MCP clients look for them.
+ * A client on an older protocol rejects the whole result over a resource_link block,
+ * so it gets none; the result's text still names the resource for resources/read.
+ */
+export function toWireResponse({ resourceLinks = [], ...response }: MCPResponse, protocolVersion: string) {
+  // Protocol versions are dates (YYYY-MM-DD), so they compare as strings.
+  if (protocolVersion < RESOURCE_LINK_PROTOCOL_VERSION) return response;
+  return { ...response, content: [...response.content, ...resourceLinks] };
+}
+
+/**
+ * A call's userId as the tools compare it: a string, or undefined for no user. Nothing
+ * checks a call against its schema, so the ID can arrive as a number, which
+ * get_user_stats shows it as, and an empty or null one means it was left out.
+ */
+function optionalUserId(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string") return value.trim() || undefined;
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
+  throw new McpError(ErrorCode.InvalidParams, "userId must be a Plex account ID, such as \"1\"");
+}
+
 // Helper: wrap a handler to check mutative ops are enabled at runtime
 function guardMutativeOp(handler: ToolHandler): ToolHandler {
-  return async (args: Record<string, unknown>) => {
+  return async (args: Record<string, unknown>, signal?: AbortSignal) => {
     if (!isMutativeOpsEnabled()) {
       throw new McpError(
         ErrorCode.InvalidRequest,
         `Mutative operations are disabled. Enable with ${PLEX_MUTATIVE_OPS_ENV_VAR}=true`
       );
     }
-    return handler(args);
+    return handler(args, signal);
   };
 }
 
@@ -42,13 +90,29 @@ export class ToolRegistry {
     return this.handlers.has(name);
   }
 
-  async handle(name: string, args: Record<string, unknown> = {}): Promise<MCPResponse> {
+  async handle(name: string, args: Record<string, unknown> = {}, signal?: AbortSignal): Promise<MCPResponse> {
     const handler = this.handlers.get(name);
     if (!handler) {
       throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
     }
-    return handler(args);
+    return handler(args, signal);
   }
+}
+
+/**
+ * Runs a tool call on the first registry that has the tool and returns the result as
+ * it goes to the client. The last registry reports a name that no registry has. Every
+ * result passes through toWireResponse, so no registry can send internal fields.
+ */
+export async function dispatchToolCall(
+  registries: readonly ToolRegistry[],
+  name: string,
+  args: Record<string, unknown>,
+  protocolVersion: string,
+  signal?: AbortSignal
+) {
+  const registry = registries.find((candidate) => candidate.has(name)) ?? registries[registries.length - 1];
+  return toWireResponse(await registry.handle(name, args, signal), protocolVersion);
 }
 
 /** Pre-registers Plex tools; mutative tools are optional */
@@ -67,12 +131,13 @@ export function createPlexToolRegistry(tools: PlexTools, options: ToolRegistryOp
     )
   );
 
-  registry.register("export_library", (args) =>
+  registry.register("export_library", (args, signal) =>
     tools.exportLibrary(
       args.libraryKey as string,
       args.type as string | undefined,
       args.outputPath as string | undefined,
-      (args.pageSize as number) || DEFAULT_LIMITS.exportPageSize
+      (args.pageSize as number) || DEFAULT_LIMITS.exportPageSize,
+      signal
     )
   );
 
@@ -132,7 +197,7 @@ export function createPlexToolRegistry(tools: PlexTools, options: ToolRegistryOp
   registry.register("get_watch_history", (args) =>
     tools.getWatchHistory(
       (args.limit as number) || DEFAULT_LIMITS.watchHistory,
-      args.userId as string | undefined,
+      optionalUserId(args.userId),
       (args.mediaType as string) || "all"
     )
   );
@@ -169,8 +234,12 @@ export function createPlexToolRegistry(tools: PlexTools, options: ToolRegistryOp
   registry.register("get_recommendations", async (args) => {
     let qualityBias = 1.0;
     let traktWatchedTitles: Set<string> | undefined;
+    const userId = optionalUserId(args.userId);
+    // The configured Trakt account is taken to be the server owner's, so another user's
+    // recommendations must not inherit its ratings or watched movies.
+    const forOwner = userId === undefined || userId === PLEX_OWNER_ACCOUNT_ID;
 
-    if (options.traktFunctions && process.env.TRAKT_ACCESS_TOKEN) {
+    if (forOwner && options.traktFunctions && process.env.TRAKT_ACCESS_TOKEN) {
       try {
         // Fetch Trakt rating distribution for quality bias
         const statsResult = await options.traktFunctions.traktGetUserStats();
@@ -204,7 +273,7 @@ export function createPlexToolRegistry(tools: PlexTools, options: ToolRegistryOp
     return tools.getRecommendations(
       args.libraryKey as string,
       (args.limit as number) || DEFAULT_LIMITS.recommendations,
-      args.userId as string | undefined,
+      userId,
       qualityBias,
       traktWatchedTitles
     );
